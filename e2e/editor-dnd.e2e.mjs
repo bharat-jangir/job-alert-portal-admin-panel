@@ -133,7 +133,7 @@ ok('drag works while collapsed', JSON.stringify(await order()) === JSON.stringif
 // ---------------------------------------------------------------- columns: blocks inside a column reorder too
 await addBlock('Columns');
 const colCard = cards().last();
-const colSelect = colCard.locator('select').first();
+const colSelect = colCard.getByLabel('Add a block to column 1');
 await colSelect.selectOption('paragraph');
 await colSelect.selectOption('paragraph');
 const inner = colCard.locator('textarea');

@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -17,7 +17,8 @@ import {
 import { X, Sparkles, Loader2, Bot, Globe, Eye } from 'lucide-react';
 import { RichTextEditor } from '@/components/RichTextEditor';
 import Editor from '@monaco-editor/react';
-import { SectionsEditor, cleanSections, type Section } from '@/components/SectionsEditor';
+import { SectionsEditor, cleanSections, blockProblem, type Section } from '@/components/SectionsEditor';
+import { PageDesign, cleanDisplay, type PostDisplay } from './PageDesign';
 import { HindiPanel, hindiPayload, type HiTranslation } from './HindiPanel';
 import { JobPreviewModal } from '@/components/JobPreviewModal';
 import { useAuth, AdminRole } from '@/lib/auth-context';
@@ -53,8 +54,9 @@ interface JobFormData {
   organizationId?: string;
   location: string;
   salary: string;
-  qualification: QualificationLevel;
-  experience: ExperienceLevel;
+  qualification: QualificationLevel | '';
+  experience: ExperienceLevel | '';
+  display: PostDisplay;
   lastDate: string;
   applyLink: string;
   description: string;
@@ -84,12 +86,20 @@ interface JobFormProps {
   onSuccess: () => void;
 }
 
-// Add helper function for date formatting
+// <input type="datetime-local"> works in local time. Slicing the UTC string moved every date
+// back by the timezone offset (5h30 in India) each time a post was saved.
 const formatDateForInput = (dateString: string) => {
-  if (!dateString) return '';
-  const date = new Date(dateString);
-  return date.toISOString().slice(0, 16); // Format: YYYY-MM-DDTHH:mm
+  const date = new Date(dateString || NaN);
+  if (isNaN(date.getTime())) return '';
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 };
+
+/** Fields the editor can empty (mirror of CLEARABLE_FIELDS in the backend update-job.dto.ts). */
+const CLEARABLE = [
+  'organization', 'organizationId', 'location', 'salary', 'qualification', 'experience', 'lastDate', 'applyLink',
+  'description', 'eligibility', 'totalVacancy', 'ageLimit', 'metaTitle', 'metaDescription', 'canonicalUrl',
+  'ogImage', 'sourceUrl', 'updateNote', 'htmlContent',
+];
 
 export function JobForm({ job, onSuccess }: JobFormProps) {
   const [error, setError] = useState<Error | null>(null);
@@ -149,8 +159,9 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
     organizationId: typeof job?.organizationId === 'object' ? job?.organizationId?._id : (job?.organizationId || ''),
     location: job?.location || '',
     salary: job?.salary || '',
-    qualification: job?.qualification || QualificationLevel.BACHELORS,
-    experience: job?.experience || ExperienceLevel.ENTRY,
+    qualification: job?.qualification || '',
+    experience: job?.experience || '',
+    display: job?.display || {},
     lastDate: formatDateForInput(job?.lastDate),
     applyLink: job?.applyLink || '',
     description: job?.description || '',
@@ -181,6 +192,25 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
   // Hindi version (translations.hi). `hiTouched` keeps untouched posts from sending `translations` at all.
   const [hi, setHi] = useState<HiTranslation | undefined>(job?.translations?.hi);
   const [hiTouched, setHiTouched] = useState(false);
+  // warn before unsaved work is lost: closing / reloading the tab, or following a link in the admin
+  const snapshot = JSON.stringify([formData, hi]);
+  const savedSnapshot = useRef(snapshot);
+  const dirty = snapshot !== savedSnapshot.current;
+  useEffect(() => {
+    if (!dirty) return;
+    const unload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    const click = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement).closest?.('a[href]');
+      if (a && a.getAttribute('target') !== '_blank' && !window.confirm('Leave without saving your changes?')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener('beforeunload', unload);
+    document.addEventListener('click', click, true);
+    return () => { window.removeEventListener('beforeunload', unload); document.removeEventListener('click', click, true); };
+  }, [dirty]);
+
   const [tagInput, setTagInput] = useState(job?.tags?.join(', ') || '');
   const [errors, setErrors] = useState<Partial<Record<keyof JobFormData, string>>>({});
   const [aiSourceUrl, setAiSourceUrl] = useState(job?.sourceUrl || '');
@@ -382,6 +412,12 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
       return;
     }
 
+    const problems = formData.sections.flatMap((s, i) => {
+      const p = blockProblem(s);
+      return p ? [`Block ${i + 1} (${s.type}): ${p}`] : [];
+    });
+    if (problems.length && !window.confirm(`Some content is incomplete and will not be saved:\n\n${problems.join('\n')}\n\nSave anyway?`)) return;
+
     setIsLoading(true);
     try {
       const iso = (v: string) => (v && !isNaN(new Date(v).getTime()) ? new Date(v).toISOString() : undefined);
@@ -396,7 +432,11 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
           .filter((d) => d.label || d.date)
           .map((d) => ({ label: d.label, date: iso(d.date) })),
         translations: hindiPayload(hi, hiTouched),
+        display: cleanDisplay(formData.display),
       };
+      // an emptied field is omitted below, so say explicitly that it should be removed
+      if (job) formattedData.clearFields = CLEARABLE.filter((k) => !formattedData[k] && job[k]);
+      else if (!Object.keys(formattedData.display).length) delete formattedData.display;
       // empty strings -> omitted (the API treats them as "not set")
       for (const k of Object.keys(formattedData)) if (formattedData[k] === '') delete formattedData[k];
 
@@ -408,6 +448,7 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
         toast.success('Job created successfully');
       }
 
+      savedSnapshot.current = snapshot;
       router.push('/admin/jobs');
       onSuccess();
     } catch (error: any) {
@@ -560,9 +601,32 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
         </div>
       </div>
 
+      <div >
+        <label className="block mb-1 font-medium">Post type <span className="text-red-500">*</span></label>
+        <select
+          className="border rounded px-2 py-1 w-full"
+          value={formData.categoryId || ''}
+          onChange={e => {
+            const selectedCat = categories.find(c => c._id === e.target.value);
+            setFormData(prev => ({
+              ...prev,
+              categoryId: e.target.value,
+              type: selectedCat ? selectedCat.slug : ''
+            }));
+          }}
+          required
+        >
+          <option value="">Select a post type</option>
+          {categories.map((category) => (
+            <option key={category._id} value={category._id}>{category.name}</option>
+          ))}
+        </select>
+        {errors.type && <div className="text-red-500 text-sm">{errors.type}</div>}
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div>
-          <label className="block text-sm font-medium mb-2">Job Title <span className="text-red-500">*</span></label>
+          <label className="block text-sm font-medium mb-2">Title <span className="text-red-500">*</span></label>
           <Input
             value={formData.title}
             onChange={(e) => handleChange('title', e.target.value)}
@@ -572,7 +636,7 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
         </div>
 
         <div>
-          <label className="block text-sm font-medium mb-1">URL Slug <span className="text-red-500">*</span></label>
+          <label className="block text-sm font-medium mb-1">URL Slug <span className="text-gray-400 font-normal">(leave empty to create it from the title)</span></label>
           <p className="text-xs text-gray-500 mb-2">
             The exact text that will appear in the web address (e.g., website.com/jobs/<strong>your-slug-here</strong>). Use only lowercase letters, numbers, and hyphens.
           </p>
@@ -627,6 +691,7 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
             value={formData.qualification}
             onChange={(e) => handleChange('qualification', e.target.value)}
           >
+            <option value="">Not specified</option>
             {Object.values(QualificationLevel).map((level) => (
               <option key={level} value={level}>
                 {level.replace('_', ' ')}
@@ -642,6 +707,7 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
             value={formData.experience}
             onChange={(e) => handleChange('experience', e.target.value)}
           >
+            <option value="">Not specified</option>
             {Object.values(ExperienceLevel).map((level) => (
               <option key={level} value={level}>
                 {level}
@@ -717,6 +783,8 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
         <SectionsEditor value={formData.sections} onChange={(v) => handleChange('sections', v)} postType={formData.type} />
       </div>
 
+
+      <PageDesign value={formData.display} onChange={(v) => handleChange('display', v)} />
 
       <HindiPanel
         jobId={job?._id}
@@ -963,19 +1031,6 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
 
       <div className="flex items-center justify-between rounded-lg border p-4">
         <div className="space-y-0.5">
-          <label className="text-base font-medium">Active Status</label>
-          <div className="text-sm text-muted-foreground">
-            Set whether this job posting is active or not
-          </div>
-        </div>
-        <Switch
-          disabled={true}
-          checked={true}
-        />
-      </div>
-
-      <div className="flex items-center justify-between rounded-lg border p-4">
-        <div className="space-y-0.5">
           <label className="text-base font-medium">Show in Bulletin</label>
           <div className="text-sm text-muted-foreground">
             Feature this job on the homepage's Latest Bulletin & Announcements section
@@ -985,29 +1040,6 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
           checked={formData.isBulletin}
           onCheckedChange={(checked) => handleChange('isBulletin', checked)}
         />
-      </div>
-
-      <div className="mb-4">
-        <label className="block mb-1 font-medium">Job Type <span className="text-red-500">*</span></label>
-        <select
-          className="border rounded px-2 py-1 w-full"
-          value={formData.categoryId || ''}
-          onChange={e => {
-            const selectedCat = categories.find(c => c._id === e.target.value);
-            setFormData(prev => ({
-              ...prev,
-              categoryId: e.target.value,
-              type: selectedCat ? selectedCat.slug : ''
-            }));
-          }}
-          required
-        >
-          <option value="">Select a Job Type</option>
-          {categories.map((category) => (
-            <option key={category._id} value={category._id}>{category.name}</option>
-          ))}
-        </select>
-        {errors.type && <div className="text-red-500 text-sm">{errors.type}</div>}
       </div>
 
       {job && revisions.length > 0 && (
@@ -1042,7 +1074,7 @@ export function JobForm({ job, onSuccess }: JobFormProps) {
           <Button
             type="button"
             variant="outline"
-            onClick={() => router.back()}
+            onClick={() => { if (!dirty || window.confirm('Leave without saving your changes?')) router.back(); }}
           >
             Cancel
           </Button>

@@ -44,12 +44,14 @@ export interface ItemCtx {
   handle: ReactNode;
   remove: () => void;
   move: (dir: -1 | 1) => void;
+  /** Adds items directly below this row. */
+  insertAfter: (added: unknown[]) => void;
 }
 
 function Row<T>({
-  id, item, index, count, remove, move, children,
+  id, item, index, count, remove, move, insertAfter, children,
 }: {
-  id: string; item: T; index: number; count: number; remove: () => void; move: (d: -1 | 1) => void;
+  id: string; item: T; index: number; count: number; remove: () => void; move: (d: -1 | 1) => void; insertAfter: (added: unknown[]) => void;
   children: (item: T, ctx: ItemCtx) => ReactNode;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id });
@@ -74,7 +76,7 @@ function Row<T>({
       style={{ transform: CSS.Transform.toString(transform), transition, position: 'relative', zIndex: isDragging ? 30 : undefined }}
       className={isDragging ? 'rounded-lg opacity-80 shadow-xl ring-2 ring-blue-400' : undefined}
     >
-      {children(item, { id, index, count, isDragging, handle, remove, move })}
+      {children(item, { id, index, count, isDragging, handle, remove, move, insertAfter })}
     </div>
   );
 }
@@ -131,6 +133,10 @@ export function SortableList<T>({
             count={items.length}
             remove={() => { ids.splice(i, 1); onChange(items.filter((_, k) => k !== i)); }}
             move={(dir) => reorder(i, i + dir)}
+            insertAfter={(added) => {
+              ids.splice(i + 1, 0, ...added.map(() => `row-${++counter.current}`));
+              onChange([...items.slice(0, i + 1), ...(added as T[]), ...items.slice(i + 1)]);
+            }}
           >
             {children}
           </Row>

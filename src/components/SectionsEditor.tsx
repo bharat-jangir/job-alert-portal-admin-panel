@@ -1,10 +1,12 @@
 'use client';
 
-import { ReactNode, useState } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import api from '@/lib/axios';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Plus, Trash2, X, Palette, RotateCcw } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Plus, Trash2, X, Palette, RotateCcw, Copy, BookmarkPlus, AlertTriangle } from 'lucide-react';
 import { SortableList } from '@/components/SortableList';
 
 /**
@@ -59,7 +61,10 @@ export type Section =
   | { type: 'toc'; title?: string; styles?: BlockStyles }
   | { type: 'ad'; slot: string; styles?: BlockStyles }
   | { type: 'columns'; columns: { blocks: Leaf[] }[]; styles?: BlockStyles }
-  | { type: 'html'; html: string; styles?: BlockStyles };
+  | { type: 'html'; html: string; styles?: BlockStyles }
+  | { type: 'group'; title?: string; blocks: GroupChild[]; styles?: BlockStyles };
+
+export type GroupChild = Leaf | { type: 'table'; title?: string; headers: string[]; rows: string[][]; align?: Align[]; styles?: BlockStyles };
 
 type BlockDef = { type: Section['type']; label: string; make: () => Section };
 const B = (type: Section['type'], label: string, make: () => Section): BlockDef => ({ type, label, make });
@@ -95,6 +100,7 @@ const GROUPS: { name: string; blocks: BlockDef[] }[] = [
     B('callout', 'Callout', () => ({ type: 'callout', tone: 'info', text: '' })),
   ] },
   { name: 'Layout', blocks: [
+    B('group', 'Section box', () => ({ type: 'group', title: '', blocks: [] })),
     B('columns', 'Columns', () => ({ type: 'columns', columns: [{ blocks: [] }, { blocks: [] }] })),
     B('separator', 'Separator', () => ({ type: 'separator', style: 'line' })),
     B('toc', 'Table of contents', () => ({ type: 'toc', title: '' })),
@@ -106,6 +112,47 @@ const GROUPS: { name: string; blocks: BlockDef[] }[] = [
 ];
 const LEAF_TYPES: Section['type'][] = ['paragraph', 'heading', 'list', 'steps', 'image', 'button', 'keyvalue', 'callout', 'quote', 'links', 'download', 'separator'];
 const LEAF_BLOCKS = GROUPS.flatMap((g) => g.blocks).filter((b) => LEAF_TYPES.includes(b.type));
+const GROUP_BLOCKS = GROUPS.flatMap((g) => g.blocks).filter((b) => b.type === 'table' || LEAF_TYPES.includes(b.type));
+
+const filled = (v?: string) => !!v?.trim();
+
+/**
+ * Why a half-filled block (or one of its rows) would be left out on save, or null.
+ * Completely empty blocks are not reported: templates start that way.
+ */
+export function blockProblem(s: Section): string | null {
+  const half = (a?: string, b?: string) => filled(a) !== filled(b);
+  switch (s.type) {
+    case 'video':
+    case 'embed':
+      return half(s.url, s.title) || (!filled(s.url) && filled(s.caption)) ? 'Needs both a link and a title.' : null;
+    case 'download':
+    case 'button':
+      return half(s.label, s.url) ? 'Needs both a label and a link.' : null;
+    case 'image':
+      return !filled(s.src) && (filled(s.alt) || filled(s.caption) || filled(s.link)) ? 'Needs an image URL.' : null;
+    case 'gallery':
+      return s.images.some((i) => !filled(i.src) && (filled(i.alt) || filled(i.caption))) ? 'An image is missing its URL.' : null;
+    case 'audio':
+      return !filled(s.src) && filled(s.title) ? 'Needs an audio URL.' : null;
+    case 'links':
+      return s.items.some((i) => half(i.label, i.url)) ? 'A link is missing its label or URL.' : null;
+    case 'faq':
+      return s.items.some((i) => half(i.question, i.answer)) ? 'A question is missing its answer (or the other way round).' : null;
+    case 'accordion':
+      return s.items.some((i) => half(i.title, i.content)) ? 'An item is missing its heading or content.' : null;
+    case 'keyvalue':
+      return s.items.some((i) => half(i.label, i.value)) ? 'A row is missing its label or value.' : null;
+    case 'timeline':
+      return s.items.some((i) => (filled(i.date) || filled(i.title) || filled(i.text)) && !(filled(i.date) && filled(i.title))) ? 'Every event needs a date and a title.' : null;
+    case 'group':
+      return s.blocks.map(blockProblem).find(Boolean) ?? null;
+    case 'columns':
+      return s.columns.flatMap((c) => c.blocks).map(blockProblem).find(Boolean) ?? null;
+    default:
+      return null;
+  }
+}
 
 const t = (rows: string[][], headers = ['Detail', 'Info'], title = ''): Section => ({ type: 'table', title, headers, rows });
 const steps = (items: string[]): Section => ({ type: 'steps', title: 'How to apply', items });
@@ -159,7 +206,7 @@ function summarize(s: Section): string {
   return clip(
     a.title || a.text || a.label || a.caption || a.alt || a.url || a.src || a.code || a.slot ||
       a.items?.[0]?.question || a.items?.[0]?.title || a.items?.[0]?.label || a.items?.[0]?.value || a.items?.[0] ||
-      a.headers?.join(' | ') || (a.columns ? `${a.columns.length} columns` : '') || a.html?.replace(/<[^>]+>/g, ' '),
+      a.headers?.join(' | ') || (a.columns ? `${a.columns.length} columns` : '') || (a.blocks ? `${a.blocks.length} blocks` : '') || a.html?.replace(/<[^>]+>/g, ' '),
   );
 }
 
@@ -543,6 +590,39 @@ function BlockBody({ s, set }: { s: Section; set: (s: Section) => void }) {
           <p className="mt-1 text-xs text-gray-500">Reserves an ad-sized box on the public page (no layout shift). Hook your ad network to <code>[data-ad-slot]</code>.</p>
         </div>
       );
+    case 'group':
+      return (
+        <div className="space-y-2">
+          <Input value={s.title ?? ''} placeholder="Section heading (optional)" onChange={(e) => set({ ...s, title: e.target.value })} className="font-semibold" />
+          <p className="text-xs text-gray-500">Use “Style” above to give the whole section its own background, border or spacing.</p>
+          <div className="rounded-md border bg-gray-50/50 p-2">
+            <SortableList items={s.blocks} onChange={(blocks) => set({ ...s, blocks })}>
+              {(b, ctx) => (
+                <div className="mb-2">
+                  <ColumnLeafBlock
+                    b={b as Leaf}
+                    handle={ctx.handle}
+                    onUpdate={(nb) => set({ ...s, blocks: s.blocks.map((x, j) => (j === ctx.index ? nb : x)) })}
+                    onDelete={ctx.remove}
+                  />
+                </div>
+              )}
+            </SortableList>
+            <select
+              className="border rounded px-2 py-1 text-xs bg-white"
+              value=""
+              aria-label="Add a block inside this section"
+              onChange={(e) => {
+                const def = GROUP_BLOCKS.find((b) => b.type === e.target.value);
+                if (def) set({ ...s, blocks: [...s.blocks, def.make() as GroupChild] });
+              }}
+            >
+              <option value="">+ Add block inside…</option>
+              {GROUP_BLOCKS.map((b) => <option key={b.type} value={b.type}>{b.label}</option>)}
+            </select>
+          </div>
+        </div>
+      );
     case 'columns':
       return (
         <div className="space-y-2">
@@ -554,6 +634,7 @@ function BlockBody({ s, set }: { s: Section; set: (s: Section) => void }) {
                   <select
                     className="border rounded px-1 py-0.5 font-normal"
                     value=""
+                    aria-label={`Add a block to column ${c + 1}`}
                     onChange={(e) => {
                       const def = LEAF_BLOCKS.find((b) => b.type === e.target.value);
                       if (def) set({ ...s, columns: s.columns.map((cc, k) => (k === c ? { blocks: [...cc.blocks, def.make() as Leaf] } : cc)) });
@@ -617,6 +698,9 @@ export function cleanBlockStyles(styles?: BlockStyles): BlockStyles | undefined 
   if (styles.customCss?.trim()) out.customCss = styles.customCss.trim();
   return Object.keys(out).length > 0 ? out : undefined;
 }
+
+/** Effects guaranteed to exist on the public site (see `safelist` in its tailwind.config.js). */
+const CLASS_PRESETS = [['Shadow', 'shadow-md'], ['Big shadow', 'shadow-lg'], ['Round corners', 'rounded-xl'], ['Italic', 'italic'], ['Capitals', 'uppercase']];
 
 /** Visual styling editor panel for individual section/element */
 export function BlockStylesEditor({
@@ -756,19 +840,17 @@ export function BlockStylesEditor({
           </select>
         </div>
 
-        {/* Margin Bottom */}
+        {/* Space below */}
         <div>
-          <label className="block font-medium text-slate-700 mb-1">Margin Bottom</label>
+          <label className="block font-medium text-slate-700 mb-1">Space below</label>
           <select
             className="w-full border rounded px-2 py-1 bg-white text-xs"
             value={cur.margin || ''}
             onChange={(e) => update({ margin: e.target.value || undefined })}
           >
             <option value="">Default</option>
-            <option value="0px">None (0px)</option>
-            <option value="8px">Small (8px)</option>
-            <option value="16px">Medium (16px)</option>
-            <option value="24px">Large (24px)</option>
+            {['0px', '8px', '16px', '24px', '40px'].map((v) => <option key={v} value={`0 0 ${v} 0`}>{v}</option>)}
+            {cur.margin && !/^0 0 (0|8|16|24|40)px 0$/.test(cur.margin) && <option value={cur.margin}>{cur.margin} (all sides)</option>}
           </select>
         </div>
 
@@ -875,10 +957,23 @@ export function BlockStylesEditor({
           </label>
           <Input
             value={cur.className || ''}
-            placeholder="e.g. shadow-md hover:shadow-lg transition-all"
+            placeholder="Pick below or type a class"
             onChange={(e) => update({ className: e.target.value })}
             className="h-7 text-xs bg-white font-mono"
           />
+          <div className="mt-1 flex flex-wrap gap-1">
+            {CLASS_PRESETS.map(([label, cls]) => {
+              const tokens = (cur.className ?? '').split(/\s+/).filter(Boolean);
+              const on = tokens.includes(cls);
+              return (
+                <button key={cls} type="button" aria-pressed={on}
+                  onClick={() => update({ className: (on ? tokens.filter((x) => x !== cls) : [...tokens, cls]).join(' ') || undefined })}
+                  className={`rounded border px-1.5 py-0.5 text-[10px] ${on ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-600'}`}>
+                  {label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Inline CSS Rules */}
@@ -941,6 +1036,11 @@ export function cleanSections(sections: Section[]): Section[] {
         if (items.length) out.push(withSt({ ...s, title: s.title?.trim() || undefined, items }));
         break;
       }
+      case 'group': {
+        const blocks = cleanSections(s.blocks) as GroupChild[];
+        if (blocks.length) out.push(withSt({ ...s, title: s.title?.trim() || undefined, blocks }));
+        break;
+      }
       case 'columns': {
         const columns = s.columns.map((c) => ({ blocks: cleanSections(c.blocks) as Leaf[] }));
         if (columns.some((c) => c.blocks.length)) out.push(withSt({ ...s, columns }));
@@ -972,11 +1072,65 @@ export function cleanSections(sections: Section[]): Section[] {
   return out;
 }
 
+type Saved = { _id: string; name: string; sections: Section[] };
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
+const errorText = (e: any, fallback: string) => {
+  const m = e?.response?.data?.error?.message ?? e?.response?.data?.message;
+  return Array.isArray(m) ? m.join(', ') : m || fallback;
+};
+
+/** The shared library of sections editors have saved for reuse. */
+function useSavedSections() {
+  const [saved, setSaved] = useState<Saved[]>([]);
+  const load = async () => {
+    try {
+      const res = await api.get('/section-templates');
+      const list = res.data?.data ?? res.data;
+      setSaved(Array.isArray(list) ? list : []);
+    } catch {
+      toast.error('Could not load saved sections');
+    }
+  };
+  useEffect(() => { load(); }, []);
+
+  const save = async (blocks: Section[]) => {
+    const sections = cleanSections(blocks);
+    if (!sections.length) return toast.error('Fill the block in before saving it');
+    const name = window.prompt('Name for this saved section (e.g. "UPSC application fee")')?.trim();
+    if (!name) return;
+    try {
+      await api.post('/section-templates', { name, sections });
+      toast.success(`Saved "${name}"`);
+      load();
+    } catch (e) {
+      toast.error(errorText(e, 'Could not save the section'));
+    }
+  };
+  const remove = async (item: Saved) => {
+    if (!window.confirm(`Delete the saved section "${item.name}"? Posts that already use it are not changed.`)) return;
+    try {
+      await api.delete(`/section-templates/${item._id}`);
+      load();
+    } catch (e) {
+      toast.error(errorText(e, 'Could not delete'));
+    }
+  };
+  return { saved, save, remove };
+}
+
 export function SectionsEditor({ value, onChange, postType }: { value: Section[]; onChange: (v: Section[]) => void; postType: string }) {
   // keyed by the row's stable id (not its index) so the open panel / collapsed state follow a block when it moves
   const [openStyleId, setOpenStyleId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [allCollapsed, setAllCollapsed] = useState(false);
+  const library = useSavedSections();
+
+  /** Blocks for a value of the "insert" menus: a block type or "saved:<id>". Always fresh copies. */
+  const blocksFor = (key: string): Section[] => {
+    if (key.startsWith('saved:')) return clone(library.saved.find((x) => `saved:${x._id}` === key)?.sections ?? []);
+    const def = GROUPS.flatMap((g) => g.blocks).find((b) => b.type === key);
+    return def ? [def.make()] : [];
+  };
 
   const applyTemplate = () => {
     if (value.length && !confirm('Replace the current blocks with the template?')) return;
@@ -1052,9 +1206,35 @@ export function SectionsEditor({ value, onChange, postType }: { value: Section[]
                   <div className="h-4 w-px bg-gray-200 mx-0.5" />
                   <Button type="button" variant="ghost" size="icon" disabled={i === 0} onClick={() => ctx.move(-1)} aria-label="Move up"><ArrowUp className="h-4 w-4" /></Button>
                   <Button type="button" variant="ghost" size="icon" disabled={i === ctx.count - 1} onClick={() => ctx.move(1)} aria-label="Move down"><ArrowDown className="h-4 w-4" /></Button>
+                  <Button type="button" variant="ghost" size="icon" onClick={() => ctx.insertAfter([clone(s)])} aria-label="Duplicate block" title="Duplicate"><Copy className="h-4 w-4" /></Button>
+                  <Button type="button" variant="ghost" size="icon" onClick={() => library.save([s])} aria-label="Save for reuse" title="Save for reuse in other posts"><BookmarkPlus className="h-4 w-4" /></Button>
+                  <select
+                    className="w-20 border rounded px-1 py-1 text-xs bg-white"
+                    value=""
+                    aria-label="Insert a block below"
+                    onChange={(e) => { if (allCollapsed) setAll(false); ctx.insertAfter(blocksFor(e.target.value)); }}
+                  >
+                    <option value="">+ below</option>
+                    {library.saved.length > 0 && (
+                      <optgroup label="Saved sections">
+                        {library.saved.map((x) => <option key={x._id} value={`saved:${x._id}`}>{x.name}</option>)}
+                      </optgroup>
+                    )}
+                    {GROUPS.map((g) => (
+                      <optgroup key={g.name} label={g.name}>
+                        {g.blocks.map((b) => <option key={b.type} value={b.type}>{b.label}</option>)}
+                      </optgroup>
+                    ))}
+                  </select>
                   <Button type="button" variant="ghost" size="icon" onClick={ctx.remove} aria-label="Delete block"><Trash2 className="h-4 w-4 text-red-500" /></Button>
                 </div>
               </div>
+
+              {blockProblem(s) && (
+                <p role="alert" className="flex items-center gap-1.5 border-b bg-amber-50 px-3 py-1 text-xs text-amber-800">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> {blockProblem(s)} The incomplete part is not saved.
+                </p>
+              )}
 
               {!folded && openStyleId === ctx.id && (
                 <div className="px-3 pt-2">
@@ -1077,6 +1257,19 @@ export function SectionsEditor({ value, onChange, postType }: { value: Section[]
       </SortableList>
 
       <div className="rounded-lg border bg-gray-50 p-3 space-y-2">
+        <div className="flex flex-wrap items-center gap-2 border-b pb-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">Saved sections</p>
+          {library.saved.map((x) => (
+            <span key={x._id} className="inline-flex items-center rounded-md border bg-white text-sm">
+              <button type="button" className="px-2 py-1 hover:bg-blue-50" onClick={() => onChange([...value, ...clone(x.sections)])}>+ {x.name}</button>
+              <button type="button" className="border-l px-1.5 py-1 text-gray-400 hover:text-red-600" aria-label={`Delete saved section ${x.name}`} onClick={() => library.remove(x)}><X className="h-3.5 w-3.5" /></button>
+            </span>
+          ))}
+          {library.saved.length === 0 && <span className="text-xs text-gray-500">None yet. Use the bookmark icon on a block to reuse it in other posts.</span>}
+          {value.length > 1 && (
+            <Button type="button" variant="outline" size="sm" onClick={() => library.save(value)}><BookmarkPlus className="h-3.5 w-3.5 mr-1" /> Save this whole layout</Button>
+          )}
+        </div>
         <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">Add block</p>
         {GROUPS.map((g) => (
           <div key={g.name} className="flex flex-wrap items-center gap-2">
